@@ -16,6 +16,9 @@ namespace Calluna.Persistence
 
         /// <inheritdoc cref="IDataSaveLoader.MarkClean"/>
         public virtual void MarkClean() { }
+
+        /// <inheritdoc cref="IDataSaveLoader.Verify"/>
+        public virtual void Verify(JToken value) { }
     }
 
     public abstract class DataSaveLoader<TData> : DataSaveLoader, Injectable
@@ -31,6 +34,12 @@ namespace Calluna.Persistence
         {
             TData data = _serializer.Deserialize<TData>(value);
             HandleLoadedData(data);
+        }
+
+        /// <summary>Deserializes <paramref name="value"/> as <see cref="Load"/> would, without handling the data.</summary>
+        public override void Verify(JToken value)
+        {
+            _serializer.Deserialize<TData>(value);
         }
 
         public override void LoadDefault()

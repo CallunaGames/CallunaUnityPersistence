@@ -66,7 +66,7 @@ Use `SqliteSaveLoaderInstaller` to wire it. Add the MonoBehaviour to your scene'
 |---|---|---|
 | File Name | `SaveData.db` | Database file name. Must end in `.db`, `.sqlite`, `.sqlite3`, or `.db3`. If no extension is provided, `.db` is appended automatically. |
 | Full Mutex | `false` | Opens the connection with `SQLITE_OPEN_FULLMUTEX` so it is safe to use from multiple threads. **Enable this when using `GameDataPersistence.SaveAsync()`.** |
-| Synchronous Off | `false` | Sets `PRAGMA synchronous=OFF`, removing WAL frame syncing. Reduces per-transaction overhead from ~2 ms to ~0.1 ms at the cost of potential data loss on OS crash or power failure. Safe on normal application exit or crash. |
+| Synchronous | `Default` | `PRAGMA synchronous`. `Default` (FULL): every commit is synced to disk (~2 ms per transaction). `Normal`: synced at WAL checkpoints - an OS crash or power loss may lose the last commits, the database stays consistent; recommended for save games. `Off`: never synced (~0.1 ms) - an OS crash or power loss can corrupt the database. An application crash loses nothing in any mode. |
 
 **Bundled dependencies:** the native `sqlite3.dll` for Windows x64 is included in `Runtime/Plugins/`. On macOS, Linux, iOS, and Android, the system sqlite3 library is used automatically. **WebGL is not supported.**
 
@@ -237,6 +237,7 @@ void FlushPendingWrite();
 void OverrideSave(Dictionary<string, JToken> data, int version);
 
 IReadOnlyList<GameDataBackup> GetBackups();
+Task<bool> CreateBackupAsync();
 void RestoreBackup(GameDataBackup backup);
 ```
 
@@ -252,7 +253,9 @@ void RestoreBackup(GameDataBackup backup);
 
 With **Create Backups** enabled in `GameDataInstaller` (the default), every successful `Load()` backs up the loaded data as a JSON file in the backup folder - written on a background thread, atomically (a quit mid-write never leaves a truncated backup). If the load migrated the data, the state before the migration is backed up as well, under its old save version - the last state the previous game version can load.
 
-Only a successful load creates backups, and only then are old ones rotated away: while loading fails, the existing backups stay unchanged. Retention per save version: the newest **Backups Per Version**, plus the newest backup of the game build (`Application.version`) before the latest one - so a buggy release that doesn't change the save version can't rotate away the last good build's backup. Backups are kept for the newest **Backup Versions Kept** save versions up to the current one; backups of a newer save version (from a newer game, after a downgrade) are never deleted.
+A failed load creates no backup and rotates none away: the existing backups stay unchanged. Retention per save version: the newest **Backups Per Version**, plus the newest backup of the game build (`Application.version`) before the latest one - so a buggy release that doesn't change the save version can't rotate away the last good build's backup. Backups are kept for the newest **Backup Versions Kept** save versions up to the current one; backups of a newer save version (from a newer game, after a downgrade) are never deleted. With **Keep Older Backups** (the default) three older ones stay in addition: the oldest backup younger than a day, the oldest between a day and a week old, and the newest one older than a week (ages counted from the newest backup) - so a save that broke unnoticed still has a backup from before, however many were created since.
+
+`CreateBackupAsync()` backs up the current state while the game runs - call it on the main thread from time to time (e.g. every half hour), otherwise a long session has no backup of its progress. Only a state that would load again is backed up: every `DataSaveLoader` is serialized and asked to `Verify` its data (a `DataSaveLoader<TData>` deserializes it, as loading would; override `Verify` for stricter checks) - about the cost of a save and a load of all data on the calling thread. The task returns `false` if a loader fails, the game data isn't loaded or the file can't be written. Every backup file is read back and compared before it counts.
 
 When loading failed, offer the player to restore one:
 
@@ -323,6 +326,7 @@ public class AutoSaveTrigger : MonoBehaviour, Injectable
 | Create Backups | `true` | Backs up the game data after every successful load (see *Backups*). |
 | Backups Per Version | `3` | Backups kept per save data version (plus the newest backup of the previous build). |
 | Backup Versions Kept | `3` | Save data versions to keep backups of. |
+| Keep Older Backups | `true` | Keeps up to 3 older backups per save data version in addition (younger than a day, a day to a week, older than a week). |
 | Backup Folder | `Backups` | Relative to `Application.persistentDataPath`, or absolute. Give every `GameDataInstaller` its own folder (or turn backups off): instances sharing one rotate each other's backups away. |
 
 ### Several GameDataPersistence instances
@@ -495,4 +499,4 @@ The following samples are available in the Package Manager under **Samples**.
 | **Game Data Sample** | Demonstrates the full `GameData` system with multiple `DataSaveLoader` instances and `GameDataMigrator` steps. |
 | **Failed Game Data Loading Sample** | Demonstrates how `GameDataPersistence.LoadingFailed` and `DataWasReset` observables behave when loading encounters an error or an unsupported version. |
 | **Observables Sample** | Demonstrates subscribing to `GameDataPersistence.LoadingFailed`, `DataWasReset`, and `SaveLoader.OnClear` to react to persistence state changes at runtime. |
-| **SQLite Sample** | Demonstrates `SqliteSaveLoader` as the persistence backend, including the `Full Mutex` and `Synchronous Off` Inspector settings. |
+| **SQLite Sample** | Demonstrates `SqliteSaveLoader` as the persistence backend, including the `Full Mutex` and `Synchronous` Inspector settings. |

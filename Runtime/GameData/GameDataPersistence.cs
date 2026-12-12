@@ -295,6 +295,72 @@ namespace Calluna.Persistence
         }
 
         /// <summary>
+        /// Backs up the current state of the game data while the game runs - <see cref="Load"/> only backs
+        /// up what it loaded, so without this a long session has no backup of its progress. Call it on the
+        /// main thread, e.g. every half hour.
+        /// <para>
+        /// Only a state that can be loaded again is backed up: every DataSaveLoader is serialized (dirty or
+        /// not) and asked to <see cref="IDataSaveLoader.Verify"/> its data - a
+        /// <see cref="DataSaveLoader{TData}"/> deserializes it, as loading would. Both run on the calling
+        /// thread and take about as long as a save and a load of all data. The file is then written on
+        /// a background thread and read back before it counts as a backup.
+        /// </para>
+        /// </summary>
+        /// <returns>
+        /// A task telling whether the backup was created; it never faults. False - with a logged warning or
+        /// error - if backups are disabled, the game data isn't loaded (or failed to, or a backup was
+        /// restored), a DataSaveLoader fails to serialize or verify, or the file can't be written.
+        /// </returns>
+        public Task<bool> CreateBackupAsync()
+        {
+            if (_backups == null)
+            {
+                Debug.LogWarning($"No backup of game data '{_arguments.GameDataId}': backups are disabled.");
+                return Task.FromResult(false);
+            }
+            if (ReferenceEquals(LastLoadResult, GameDataLoadResult.NotLoaded) || !LastLoadResult.Succeeded ||
+                _loadFailed.Value || _backupRestored)
+            {
+                Debug.LogWarning(
+                    $"No backup of game data '{_arguments.GameDataId}': it isn't loaded, so the state in memory " +
+                    "isn't the player's.");
+                return Task.FromResult(false);
+            }
+
+            Dictionary<string, JToken> data = new Dictionary<string, JToken>(_saveLoaders.Count);
+            foreach (IDataSaveLoader saveLoader in _saveLoaders.Values)
+            {
+                try
+                {
+                    JToken serialized = saveLoader.GetSerializedData();
+                    saveLoader.Verify(serialized);
+                    data[saveLoader.DataId] = serialized;
+                }
+                catch (Exception e)
+                {
+                    Debug.LogError(
+                        $"No backup of game data '{_arguments.GameDataId}': the data of '{saveLoader.DataId}' " +
+                        "can't be serialized or wouldn't load again.");
+                    Debug.LogException(e);
+                    return Task.FromResult(false);
+                }
+            }
+            if (data.Count == 0)
+                return Task.FromResult(false);
+
+            try
+            {
+                return _backups.CreateAsync(new[] { (currentVersion, data) }, currentVersion, Application.version,
+                    DateTime.UtcNow);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Failed to back up game data '{_arguments.GameDataId}': {e}");
+                return Task.FromResult(false);
+            }
+        }
+
+        /// <summary>
         /// Replaces the stored game data with <paramref name="backup"/>. The replaced data is kept next to
         /// the save (e.g. <c>Lofelia.db.before-restore-&lt;time&gt;</c>) where the SaveLoader supports it.
         /// The backup itself stays unchanged, so it can be restored again if loading it fails.
@@ -487,7 +553,9 @@ namespace Calluna.Persistence
         private void CreateBackups(Dictionary<string, JToken> loadedData, Dictionary<string, JToken> beforeMigration,
             int storedVersion)
         {
-            if (_backups == null)
+            // A save with a version but no data loads as a new game - nothing worth restoring, and it
+            // would take the place of a backup that is.
+            if (_backups == null || loadedData.Count == 0)
                 return;
             try
             {

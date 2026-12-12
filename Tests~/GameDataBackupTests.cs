@@ -83,6 +83,16 @@ namespace Calluna.Persistence.Tests
 
             public void LoadDefault() => Loaded = null;
             public JToken GetSerializedData() => Value;
+
+            public bool VerifyThrows;
+            public JToken Verified;
+
+            public void Verify(JToken value)
+            {
+                if (VerifyThrows)
+                    throw new InvalidOperationException("Simulated verification failure");
+                Verified = value;
+            }
         }
 
         private class AddingMigrator : IGameDataMigrator
@@ -157,11 +167,28 @@ namespace Calluna.Persistence.Tests
 
         private static readonly DateTime T0 = new DateTime(2026, 9, 30, 12, 0, 0, DateTimeKind.Utc);
 
-        private static void Create(GameDataBackupStore store, int saveVersion, int currentVersion, int minute, string build)
+        private static void Create(GameDataBackupStore store, int saveVersion, int currentVersion, int minute, string build) =>
+            CreateAt(store, saveVersion, currentVersion, T0.AddMinutes(minute), build);
+
+        private static void CreateAt(GameDataBackupStore store, int saveVersion, int currentVersion, DateTime createdUtc,
+            string build)
         {
-            store.CreateAsync(new[] { (saveVersion, new Dictionary<string, JToken> { ["a"] = JToken.FromObject(minute) }) },
-                currentVersion, build, T0.AddMinutes(minute)).Wait();
+            bool created = store.CreateAsync(
+                new[] { (saveVersion, new Dictionary<string, JToken> { ["a"] = JToken.FromObject(createdUtc.Ticks) }) },
+                currentVersion, build, createdUtc).Result;
+            Assert.That(created, Is.True);
         }
+
+        private GameDataBackupStore StoreKeepingOlder(int perVersion) => new GameDataBackupStore(
+            new GameDataBackupStore.Settings
+            {
+                Directory = _directory,
+                BackupsPerVersion = perVersion,
+                OlderBackupAges = new[] { TimeSpan.FromDays(7), TimeSpan.FromDays(1) },
+            });
+
+        private static double[] AgesInHours(GameDataBackupStore store, DateTime now) =>
+            store.List().Select(b => (now - b.CreatedUtc).TotalHours).ToArray();
 
         // -----------------------------------------------------------------------
         // Creating backups
@@ -180,6 +207,95 @@ namespace Calluna.Persistence.Tests
             Assert.That(backups[0].SaveVersion, Is.EqualTo(1));
             Assert.That(backups[0].GameVersion, Is.EqualTo(Application.version));
             Assert.That(Store().ReadData(backups[0])["a"].Value<int>(), Is.EqualTo(7));
+        }
+
+        [Test]
+        [Description("A save with a version but no data (it loads as a new game) => no backup.")]
+        public void Load_VersionWithoutData_CreatesNoBackup()
+        {
+            MemoryStore store = new MemoryStore();
+            store.Save(GameDataPersistence.VersionKey, 1);
+            GameDataPersistence persistence = BuildPersistence(store, 0, 1, new IDataSaveLoader[] { new Loader("a") });
+
+            LoadAndWait(persistence);
+
+            Assert.That(persistence.GetBackups(), Is.Empty);
+        }
+
+        // -----------------------------------------------------------------------
+        // Backups at runtime (1.13.0)
+        // -----------------------------------------------------------------------
+
+        [Test]
+        [Description("CreateBackupAsync => a backup of the current state of every loader at the current save " +
+                     "version, each verified first.")]
+        public void CreateBackupAsync_BacksUpCurrentState()
+        {
+            Loader a = new Loader("a");
+            Loader b = new Loader("b") { Value = JToken.FromObject("new") };
+            GameDataPersistence persistence = BuildPersistence(StoreWith(2, 7), 0, 2, new IDataSaveLoader[] { a, b });
+            LoadAndWait(persistence);
+            a.Value = JToken.FromObject(42);
+
+            bool created = persistence.CreateBackupAsync().Result;
+
+            Assert.That(created, Is.True);
+            GameDataBackup newest = persistence.GetBackups()[0];
+            Dictionary<string, JToken> data = Store().ReadData(newest);
+            Assert.That(newest.SaveVersion, Is.EqualTo(2));
+            Assert.That(data["a"].Value<int>(), Is.EqualTo(42));
+            Assert.That(data["b"].Value<string>(), Is.EqualTo("new"));
+            Assert.That(a.Verified.Value<int>(), Is.EqualTo(42));
+        }
+
+        [Test]
+        [Description("CreateBackupAsync with a loader whose data wouldn't load again => false, no backup.")]
+        public void CreateBackupAsync_VerificationFails_CreatesNoBackup()
+        {
+            Loader a = new Loader("a");
+            GameDataPersistence persistence = BuildPersistence(StoreWith(1, 7), 0, 1, new IDataSaveLoader[] { a });
+            LoadAndWait(persistence);
+            int before = persistence.GetBackups().Count;
+            a.VerifyThrows = true;
+
+            LogAssert.Expect(LogType.Error, new Regex("wouldn't load again"));
+            LogAssert.Expect(LogType.Exception, new Regex("Simulated verification failure"));
+            bool created = persistence.CreateBackupAsync().Result;
+
+            Assert.That(created, Is.False);
+            Assert.That(persistence.GetBackups().Count, Is.EqualTo(before));
+        }
+
+        [Test]
+        [Description("CreateBackupAsync before a load, or after a failed one => false, no backup: the state in " +
+                     "memory isn't the player's.")]
+        public void CreateBackupAsync_NotLoaded_CreatesNoBackup()
+        {
+            MemoryStore store = StoreWith(1, 7);
+            GameDataPersistence notLoaded = BuildPersistence(store, 0, 1, new IDataSaveLoader[] { new Loader("a") });
+            LogAssert.Expect(LogType.Warning, new Regex("it isn't loaded"));
+            Assert.That(notLoaded.CreateBackupAsync().Result, Is.False);
+
+            GameDataPersistence failed = BuildPersistence(store, 0, 1, new IDataSaveLoader[] { new Loader("a") { Throw = true } });
+            LogAssert.Expect(LogType.Error, new Regex("Failed to load game data"));
+            LogAssert.Expect(LogType.Exception, new Regex("InvalidOperationException"));
+            LoadAndWait(failed);
+            LogAssert.Expect(LogType.Warning, new Regex("it isn't loaded"));
+            Assert.That(failed.CreateBackupAsync().Result, Is.False);
+
+            Assert.That(failed.GetBackups(), Is.Empty);
+        }
+
+        [Test]
+        [Description("CreateBackupAsync with backups disabled => false.")]
+        public void CreateBackupAsync_Disabled_ReturnsFalse()
+        {
+            GameDataPersistence persistence = BuildPersistence(StoreWith(1, 7), 0, 1, new IDataSaveLoader[] { new Loader("a") },
+                backupsEnabled: false);
+            LoadAndWait(persistence);
+
+            LogAssert.Expect(LogType.Warning, new Regex("backups are disabled"));
+            Assert.That(persistence.CreateBackupAsync().Result, Is.False);
         }
 
         [Test]
@@ -296,6 +412,33 @@ namespace Calluna.Persistence.Tests
         }
 
         [Test]
+        [Description("Older backup ages of 1 and 7 days => besides the newest ones, the oldest backup younger " +
+                     "than a day, the oldest between 1 and 7 days and the newest older than 7 days stay.")]
+        public void Rotation_OlderBackupAges_KeepsOnePerAge()
+        {
+            GameDataBackupStore store = StoreKeepingOlder(perVersion: 2);
+            foreach (int hours in new[] { -240, -192, -120, -72, -20, -10, -2, -1, 0 })
+                CreateAt(store, 5, 5, T0.AddHours(hours), "1.0");
+
+            Assert.That(AgesInHours(store, T0), Is.EqualTo(new[] { 0d, 1d, 20d, 120d, 192d }));
+        }
+
+        [Test]
+        [Description("A backup every hour for 20 days (a game left running) => the older backups still grow old " +
+                     "instead of being replaced by every new one: one is from more than 7 days ago.")]
+        public void Rotation_OlderBackupAges_FrequentBackupsStillGrowOld()
+        {
+            GameDataBackupStore store = StoreKeepingOlder(perVersion: 2);
+            for (int hour = 0; hour <= 24 * 8; hour++)
+                CreateAt(store, 5, 5, T0.AddHours(hour), "1.0");
+            Assert.That(AgesInHours(store, T0.AddHours(24 * 8)), Is.EqualTo(new[] { 0d, 1d, 16d, 38d, 192d }));
+
+            for (int hour = 24 * 8 + 1; hour <= 24 * 20; hour++)
+                CreateAt(store, 5, 5, T0.AddHours(hour), "1.0");
+            Assert.That(AgesInHours(store, T0.AddHours(24 * 20)), Is.EqualTo(new[] { 0d, 1d, 18d, 172d }));
+        }
+
+        [Test]
         [Description("An unreadable file in the backup folder => skipped when listing, not deleted.")]
         public void List_UnreadableFile_SkippedAndKept()
         {
@@ -353,7 +496,7 @@ namespace Calluna.Persistence.Tests
 
             Assert.That(store.Load<int>("a"), Is.EqualTo(7), "The restored data must not be overwritten.");
 
-            persistence.Load();
+            LoadAndWait(persistence);
             Assert.That(loader.Loaded.Value<int>(), Is.EqualTo(107), "Restored data is migrated on load.");
             persistence.Save();
             Assert.That(store.Load<int>("a"), Is.EqualTo(-5), "Saving works again after the load.");

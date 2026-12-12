@@ -24,6 +24,11 @@ namespace Calluna.Persistence
     /// since that order isn't guaranteed - still work, but on a short-lived connection that is closed
     /// right away, so no connection is left open after the loader was cleaned up.
     /// </para>
+    /// <para>
+    /// Thread-safe: one operation runs at a time, and a batch (the transaction of a save) keeps the
+    /// others out until it's committed or rolled back. A <see cref="Load{T}"/> on the main thread
+    /// therefore waits for a background save to finish instead of reading into its open transaction.
+    /// </para>
     /// <para><b>Platform note:</b> WebGL is not supported.</para>
     /// </summary>
     public class SqliteSaveLoader : SaveLoader, IBatchableSaveLoader, IArchivableSaveLoader, Injectable, Cleanable
@@ -42,32 +47,32 @@ namespace Calluna.Persistence
 
         private JsonSerializer _serializer;
         private string _path;
-        private bool _synchronousOff;
+        private SqliteSynchronousMode _synchronous;
         private bool _fullMutex;
         private SQLiteConnection _connection;
         private bool _isCleaned;
         // A batch begun after Clean() runs on its own connection, closed when the batch ends.
         private SQLiteConnection _batchConnection;
 
-        // Guards the connection's lifetime: regular operations take a read lock (so they can
-        // still run concurrently with each other), while Clean() takes a write lock so it can
-        // only close the connection once every in-flight operation - including ones dispatched
-        // to a background thread via GameDataWriter.SaveAsync() - has finished. Without this,
-        // DI cleanup order (which is not guaranteed) can close the connection while a background
-        // write is still using it, producing a "bad parameter or other API misuse" SQLiteException.
-        // A batch holds its read lock from BeginBatch until CommitBatch/RollbackBatch, so the
-        // connection can't be closed in the middle of a transaction; recursion is allowed for the
-        // operations inside the batch.
+        // One operation at a time on the connection - held from BeginBatch until CommitBatch/RollbackBatch
+        // (reentrant for the operations inside the batch), and by Clean(), Clear() and Archive() while they
+        // close the connection and touch the files. Without it:
+        // - DI cleanup order (which is not guaranteed) can close the connection while a background
+        //   GameDataWriter.SaveAsync() write is still using it ("bad parameter or other API misuse");
+        // - an operation of another thread runs inside the open transaction of a background save - its write
+        //   is rolled back with it, or committed although the caller never asked for a batch;
+        // - an operation reopens the database between Archive() closing it and moving its files.
+        // Until 1.12 a ReaderWriterLockSlim that let operations and batches run concurrently.
         // Internal (rather than private) so tests can hold/release it directly to deterministically
         // simulate an in-flight operation, the same way BlockingSaveLoader does in GameDataWriterTests.
-        internal readonly ReaderWriterLockSlim _connectionLock = new(LockRecursionPolicy.SupportsRecursion);
+        internal readonly object _connectionLock = new object();
 
         public void Inject(Resolver resolver)
         {
             _serializer = resolver.Resolve<JsonSerializer>();
             Arguments arguments = resolver.Resolve<Arguments>();
             _path = Path.Combine(Application.persistentDataPath, arguments.FileName);
-            _synchronousOff = arguments.SynchronousOff;
+            _synchronous = arguments.Synchronous;
             _fullMutex = arguments.FullMutex;
         }
 
@@ -80,23 +85,36 @@ namespace Calluna.Persistence
         /// </summary>
         public void Clean()
         {
-            CloseConnection();
-            _isCleaned = true;
+            // Waits for any in-flight operation (including a background SaveAsync write) to
+            // finish before closing. Bounded so a stuck disk op can't hang the app on quit
+            // forever - if that happens the connection is force-closed anyway and a warning
+            // is logged, since leaving quit unable to complete is worse than a rare misuse error.
+            bool acquired = Monitor.TryEnter(_connectionLock, CleanLockTimeout);
+            try
+            {
+                if (!acquired)
+                    Debug.LogWarning(
+                        "SqliteSaveLoader.Clean: timed out waiting for in-flight operations to " +
+                        "finish. Closing the connection anyway.");
+                _connection?.Close();
+                _connection = null;
+                _isCleaned = true;
+            }
+            finally
+            {
+                if (acquired)
+                    Monitor.Exit(_connectionLock);
+            }
         }
 
         public bool Has(string id)
         {
-            _connectionLock.EnterReadLock();
-            try
+            lock (_connectionLock)
             {
                 // Don't create the database just to answer that it has no data.
                 if (_connection == null && _batchConnection == null && !File.Exists(_path))
                     return false;
                 return Run(connection => connection.Find<Entry>(id) != null);
-            }
-            finally
-            {
-                _connectionLock.ExitReadLock();
             }
         }
 
@@ -129,7 +147,7 @@ namespace Calluna.Persistence
         void IBatchableSaveLoader.BeginBatch()
         {
             // Held until CommitBatch/RollbackBatch - see _connectionLock.
-            _connectionLock.EnterReadLock();
+            Monitor.Enter(_connectionLock);
             try
             {
                 if (_isCleaned)
@@ -145,13 +163,15 @@ namespace Calluna.Persistence
             catch
             {
                 CloseBatchConnection();
-                _connectionLock.ExitReadLock();
+                Monitor.Exit(_connectionLock);
                 throw;
             }
         }
 
         void IBatchableSaveLoader.CommitBatch()
         {
+            if (!Monitor.IsEntered(_connectionLock))
+                throw new InvalidOperationException("CommitBatch without a batch begun on this thread.");
             try
             {
                 (_batchConnection ?? Connection).Commit();
@@ -164,6 +184,10 @@ namespace Calluna.Persistence
 
         void IBatchableSaveLoader.RollbackBatch()
         {
+            // A CommitBatch that threw already ended the batch (sqlite-net rolls a failed commit back) -
+            // by now the connection may be running another thread's batch.
+            if (!Monitor.IsEntered(_connectionLock))
+                return;
             try
             {
                 (_batchConnection ?? Connection).Rollback();
@@ -174,23 +198,26 @@ namespace Calluna.Persistence
             }
         }
 
+        /// <exception cref="TimeoutException">An operation didn't finish in time - nothing was deleted.</exception>
         public void Clear()
         {
-            CloseConnection();
-            DeleteDatabaseFiles(_path);
+            RunWithClosedConnection("Clear", () => DeleteDatabaseFiles(_path));
             OnClear?.Invoke();
         }
 
+        /// <exception cref="TimeoutException">An operation didn't finish in time - nothing was moved.</exception>
         void IArchivableSaveLoader.Archive(string suffix)
         {
-            CloseConnection();
-            // Closing the last connection checkpoints the WAL, but a crashed session may have left
-            // -wal/-shm files - they belong to the archived database.
-            foreach (string file in new[] { _path, _path + "-wal", _path + "-shm" })
+            RunWithClosedConnection("Archive", () =>
             {
-                if (File.Exists(file))
-                    File.Move(file, InsertSuffix(file, suffix));
-            }
+                // Closing the last connection checkpoints the WAL, but a crashed session may have left
+                // -wal/-shm files - they belong to the archived database.
+                foreach (string file in new[] { _path, _path + "-wal", _path + "-shm" })
+                {
+                    if (File.Exists(file))
+                        File.Move(file, InsertSuffix(file, suffix));
+                }
+            });
         }
 
         // "Save.db-wal" + ".x" => "Save.db.x-wal", so the archived journal still sits next to its database.
@@ -206,18 +233,11 @@ namespace Calluna.Persistence
 
         private TResult RunLocked<TResult>(Func<SQLiteConnection, TResult> operation)
         {
-            _connectionLock.EnterReadLock();
-            try
-            {
+            lock (_connectionLock)
                 return Run(operation);
-            }
-            finally
-            {
-                _connectionLock.ExitReadLock();
-            }
         }
 
-        // Must be called with the read lock held.
+        // Must be called with the lock held.
         private TResult Run<TResult>(Func<SQLiteConnection, TResult> operation)
         {
             try
@@ -239,9 +259,7 @@ namespace Calluna.Persistence
         private void EndBatch()
         {
             CloseBatchConnection();
-            // Commit may already have released it if it threw and RollbackBatch followed.
-            if (_connectionLock.IsReadLockHeld)
-                _connectionLock.ExitReadLock();
+            Monitor.Exit(_connectionLock);
         }
 
         private void CloseBatchConnection()
@@ -250,26 +268,26 @@ namespace Calluna.Persistence
             _batchConnection = null;
         }
 
-        private void CloseConnection()
+        // Closes the connection and runs the file operation while no other operation can reopen the
+        // database. Unlike Clean() it gives up when an operation doesn't finish in time: moving or deleting
+        // the files of a database that is still being written would lose or corrupt data.
+        private void RunWithClosedConnection(string name, Action fileOperation)
         {
-            // Waits for any in-flight operation (including a background SaveAsync write) to
-            // finish before closing. Bounded so a stuck disk op can't hang the app on quit
-            // forever - if that happens the connection is force-closed anyway and a warning
-            // is logged, since leaving quit unable to complete is worse than a rare misuse error.
-            bool acquired = _connectionLock.TryEnterWriteLock(CleanLockTimeout);
+            if (!Monitor.TryEnter(_connectionLock, CleanLockTimeout))
+                throw new TimeoutException(
+                    $"SqliteSaveLoader.{name}: timed out waiting for in-flight operations to finish. " +
+                    $"'{_path}' was left unchanged.");
             try
             {
-                if (!acquired)
-                    Debug.LogWarning(
-                        "SqliteSaveLoader.Clean: timed out waiting for in-flight operations to " +
-                        "finish. Closing the connection anyway.");
+                if (_batchConnection != null || _connection is { IsInTransaction: true })
+                    throw new InvalidOperationException($"SqliteSaveLoader.{name} can't run inside a batch.");
                 _connection?.Close();
                 _connection = null;
+                fileOperation();
             }
             finally
             {
-                if (acquired)
-                    _connectionLock.ExitWriteLock();
+                Monitor.Exit(_connectionLock);
             }
         }
 
@@ -286,10 +304,10 @@ namespace Calluna.Persistence
                 // better write throughput for the many small writes produced by per-key saves.
                 conn.ExecuteScalar<string>("PRAGMA journal_mode=WAL;");
 
-                // synchronous=OFF removes WAL frame syncing entirely, reducing per-transaction
-                // overhead from ~2ms to ~0.1ms. Risk: data may be lost on OS crash or power loss
-                // (not on application crash — SQLite always rolls back uncommitted transactions).
-                if (_synchronousOff)
+                // See SqliteSynchronousMode. Default sets nothing: SQLite's own default (FULL).
+                if (_synchronous == SqliteSynchronousMode.Normal)
+                    conn.ExecuteScalar<string>("PRAGMA synchronous=NORMAL;");
+                else if (_synchronous == SqliteSynchronousMode.Off)
                     conn.ExecuteScalar<string>("PRAGMA synchronous=OFF;");
 
                 conn.CreateTable<Entry>();
@@ -322,12 +340,8 @@ namespace Calluna.Persistence
             /// </summary>
             public bool FullMutex;
 
-            /// <summary>
-            /// When <c>true</c>, sets <c>PRAGMA synchronous=OFF</c>, removing WAL frame syncing.
-            /// Reduces per-transaction overhead from ~2ms to ~0.1ms at the cost of potential
-            /// data loss on OS crash or power failure (not on normal application exit or crash).
-            /// </summary>
-            public bool SynchronousOff;
+            /// <summary>See <see cref="SqliteSynchronousMode"/>.</summary>
+            public SqliteSynchronousMode Synchronous;
         }
     }
 }

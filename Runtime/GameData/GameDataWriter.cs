@@ -25,6 +25,10 @@ namespace Calluna.Persistence
         private readonly object _writeLock = new object();
         private Task<SaveResult> _pendingWrite;
         private List<(string Id, JToken Data)> _pendingSnapshot;
+        // Whether the background write still picks up a queued snapshot. Not the task's IsCompleted: the
+        // task is still running for a moment after it found nothing queued, and a snapshot queued in that
+        // moment would never be written.
+        private bool _writeInProgress;
         private bool _mainThreadFallbackWarningLogged;
 
         /// <summary>
@@ -107,12 +111,13 @@ namespace Calluna.Persistence
             // previously queued snapshot.
             lock (_writeLock)
             {
-                if (_pendingWrite != null && !_pendingWrite.IsCompleted)
+                if (_writeInProgress)
                 {
                     _pendingSnapshot = snapshot;
                     return _pendingWrite;
                 }
 
+                _writeInProgress = true;
                 _pendingWrite = Task.Run(() => WriteSnapshotBackground(snapshot));
                 return _pendingWrite;
             }
@@ -151,17 +156,34 @@ namespace Calluna.Persistence
         // gets the result of its own snapshot (or of a newer one that replaced it).
         private SaveResult WriteSnapshotBackground(List<(string Id, JToken Data)> snapshot)
         {
-            SaveResult result = Write(snapshot);
-
-            // If a newer snapshot arrived while we were writing, commit it now.
-            List<(string Id, JToken Data)> next;
-            lock (_writeLock)
+            while (true)
             {
-                next = _pendingSnapshot;
-                _pendingSnapshot = null;
-            }
+                SaveResult result;
+                try
+                {
+                    result = Write(snapshot);
+                }
+                catch
+                {
+                    // Write reports failures as a result; only OnWriteCompleted can throw here. Later
+                    // saves must still start a write of their own.
+                    lock (_writeLock)
+                        _writeInProgress = false;
+                    throw;
+                }
 
-            return next != null ? WriteSnapshotBackground(next) : result;
+                // If a newer snapshot arrived while we were writing, commit it now.
+                lock (_writeLock)
+                {
+                    snapshot = _pendingSnapshot;
+                    _pendingSnapshot = null;
+                    if (snapshot == null)
+                    {
+                        _writeInProgress = false;
+                        return result;
+                    }
+                }
+            }
         }
 
         private SaveResult Write(List<(string Id, JToken Data)> snapshot)
