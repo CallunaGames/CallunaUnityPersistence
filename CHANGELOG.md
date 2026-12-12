@@ -1,6 +1,6 @@
-## [1.13.0-pre.1] - 2026-12-12
+## [1.13.0] - 2026-12-13
 
-Requires `com.calluna.core` 1.7.0 and `com.calluna.di` 1.6.0. Not yet tested in the game.
+Requires `com.calluna.core` 1.7.0 and `com.calluna.di` 1.6.0. Consolidates 1.13.0-pre.1 and pre.2, tested in the game (Recording build: load, save, restart, runtime backup, restoring backups, failed restores, a save of a newer version).
 
 ### Added
 - **Backups at runtime**: `GameDataPersistence.CreateBackupAsync()` backs up the current state while the game runs - `Load()` only backs up what it loaded, so a long session had no backup of its progress. Every `DataSaveLoader` is serialized (dirty or not) and verified first, on the calling thread; returns a `Task<bool>` that never faults.
@@ -12,6 +12,7 @@ Requires `com.calluna.core` 1.7.0 and `com.calluna.di` 1.6.0. Not yet tested in 
 - **`SqliteSaveLoader` runs one operation at a time**, and a batch keeps other threads out until it's committed or rolled back. Before, operations ran concurrently on the shared connection: a `Load`/`Save` on the main thread during a background `SaveAsync()` ran inside that save's transaction - a rollback took its write along - and a batch begun after `Clean()` shared its short-lived connection with other threads. A main-thread operation now waits for a running background save (a few ms).
 - **`SqliteSaveLoader.Clear()` and `Archive` (`ArchiveStoredData`, `RestoreBackup`) throw `TimeoutException`** when an operation doesn't finish within 5 s, and leave the database untouched. Before, they closed the connection anyway and deleted or moved the files of a database still in use. The files are now moved or deleted before another operation can reopen the database. `Clean()` still closes after the timeout, so quitting can't hang.
 - **A backup is read back before it counts**: a file that didn't reach the disk as written is dropped and rotates no older backup away.
+- A backup whose data can't be read (readable header, broken or empty `Data`) doesn't count among the kept backups and is not deleted. Before, it took the place of a good one, which rotation then deleted.
 - A save with a version but no data (it loads as a new game) is no longer backed up.
 
 ### Fixed

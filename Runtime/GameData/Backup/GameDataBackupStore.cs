@@ -140,7 +140,9 @@ namespace Calluna.Persistence
 
         private void Rotate(int currentVersion)
         {
-            List<GameDataBackup> backups = List();
+            // A backup whose data can't be read (List only reads the header) takes no place of a good
+            // one. Like other unreadable files it is left alone - for support, and never restorable anyway.
+            List<GameDataBackup> backups = List().Where(HasReadableData).ToList();
             List<IGrouping<int, GameDataBackup>> versions = backups
                 .Where(backup => backup.SaveVersion <= currentVersion)
                 .GroupBy(backup => backup.SaveVersion)
@@ -154,6 +156,18 @@ namespace Calluna.Persistence
                     : versions[i];
                 foreach (GameDataBackup backup in toDelete)
                     File.Delete(backup.FilePath);
+            }
+        }
+
+        private bool HasReadableData(GameDataBackup backup)
+        {
+            try
+            {
+                return ReadData(backup).Count > 0;
+            }
+            catch (Exception)
+            {
+                return false;
             }
         }
 

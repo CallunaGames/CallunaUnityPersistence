@@ -454,6 +454,26 @@ namespace Calluna.Persistence.Tests
             Assert.That(File.Exists(broken), Is.True);
         }
 
+        [Test]
+        [Description("A backup with a readable header but broken data => still listed (restoring it fails), but it " +
+                     "takes no place among the kept ones and is not deleted.")]
+        public void Rotation_BackupWithUnreadableData_TakesNoPlace()
+        {
+            GameDataBackupStore store = Store(perVersion: 2);
+            for (int minute = 1; minute <= 3; minute++)
+                Create(store, 5, 5, minute, "1.0");
+            GameDataBackup newest = store.List()[0];
+            JObject content = JObject.Parse(File.ReadAllText(newest.FilePath));
+            content["Data"] = 5;
+            File.WriteAllText(newest.FilePath, content.ToString(Newtonsoft.Json.Formatting.None));
+
+            Create(store, 5, 5, 4, "1.0");
+
+            Assert.That(store.List().Select(b => b.CreatedUtc),
+                Is.EqualTo(new[] { T0.AddMinutes(4), T0.AddMinutes(3), T0.AddMinutes(2) }),
+                "The broken backup of minute 3 pushed the good one of minute 2 out.");
+        }
+
         // -----------------------------------------------------------------------
         // Restoring
         // -----------------------------------------------------------------------
