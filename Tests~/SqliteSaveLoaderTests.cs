@@ -49,7 +49,8 @@ namespace Calluna.Persistence.Tests
         // Helpers
         // -----------------------------------------------------------------------
 
-        private static SqliteSaveLoader BuildLoader(string fileName)
+        private static SqliteSaveLoader BuildLoader(string fileName,
+            SqliteSynchronousMode synchronous = SqliteSynchronousMode.Default)
         {
             Mock<Resolver> serializerResolver = new Mock<Resolver>();
             serializerResolver.Setup(r => r.ResolveOptional<Newtonsoft.Json.JsonSerializerSettings>())
@@ -63,7 +64,7 @@ namespace Calluna.Persistence.Tests
             Mock<Resolver> loaderResolver = new Mock<Resolver>();
             loaderResolver.Setup(r => r.Resolve<JsonSerializer>()).Returns(serializer);
             loaderResolver.Setup(r => r.Resolve<SqliteSaveLoader.Arguments>())
-                .Returns(new SqliteSaveLoader.Arguments { FileName = fileName });
+                .Returns(new SqliteSaveLoader.Arguments { FileName = fileName, Synchronous = synchronous });
 
             SqliteSaveLoader loader = new SqliteSaveLoader();
             ((Injectable)loader).Inject(loaderResolver.Object);
@@ -319,71 +320,79 @@ namespace Calluna.Persistence.Tests
         // -----------------------------------------------------------------------
 
         [Test]
-        [Description("Clean() called while an operation holds the connection's read lock => blocks until the " +
+        [Description("Clean() called while an operation holds the connection's lock => blocks until the " +
                       "lock is released, then closes without throwing. Regression test for the shutdown race " +
                       "where DI cleanup order let Clean() close the connection while a background " +
                       "GameDataWriter.SaveAsync() write was still using it (SQLiteException: bad parameter or " +
                       "other API misuse).")]
-        public void Clean_WhileOperationHoldsReadLock_WaitsForReleaseThenCloses()
+        public void Clean_WhileOperationHoldsLock_WaitsForReleaseThenCloses()
         {
             // Open the connection before grabbing the lock ourselves.
             _loader.Save("warmup", 1);
 
             // Simulate an in-flight Save()/Load()/batch call the same way BlockingSaveLoader
-            // simulates one in GameDataWriterTests — by holding the read lock open.
-            _loader._connectionLock.EnterReadLock();
+            // simulates one in GameDataWriterTests — by holding the lock.
+            bool held = true;
+            Monitor.Enter(_loader._connectionLock);
             try
             {
                 Task cleanTask = Task.Run(() => ((Cleanable)_loader).Clean());
 
                 // While the simulated operation still holds the lock, Clean() must not complete.
                 Assert.That(cleanTask.Wait(TimeSpan.FromMilliseconds(300)), Is.False,
-                    "Clean() completed while an operation still held the read lock.");
+                    "Clean() completed while an operation still held the lock.");
 
-                _loader._connectionLock.ExitReadLock();
+                Monitor.Exit(_loader._connectionLock);
+                held = false;
 
                 Assert.That(cleanTask.Wait(TimeSpan.FromSeconds(5)), Is.True,
-                    "Clean() did not complete shortly after the read lock was released.");
+                    "Clean() did not complete shortly after the lock was released.");
             }
             finally
             {
-                if (_loader._connectionLock.IsReadLockHeld)
-                    _loader._connectionLock.ExitReadLock();
+                if (held)
+                    Monitor.Exit(_loader._connectionLock);
             }
 
             Assert.DoesNotThrow(() => _loader.Save("warmup", 2));
         }
 
         [Test]
-        [Description("Clean() whose wait for the write lock times out (e.g. a stuck operation) => logs a " +
+        [Description("Clean() whose wait for the lock times out (e.g. a stuck operation) => logs a " +
                       "warning and closes the connection anyway instead of hanging the app on quit forever.")]
         public void Clean_LockWaitTimesOut_LogsWarningAndClosesAnyway()
         {
             _loader.Save("warmup", 1);
 
+            LogAssert.Expect(LogType.Warning, new Regex("timed out waiting"));
+            WhileAnotherThreadHoldsLock(() => Assert.DoesNotThrow(() => ((Cleanable)_loader).Clean()));
+
+            // Clean() closed _connection despite the timeout, so this reopens it.
+            Assert.DoesNotThrow(() => _loader.Save("warmup", 2));
+        }
+
+        // Runs the action with a 100 ms lock timeout while another thread holds the lock, as a stuck
+        // operation would. Another thread: the lock is reentrant, so this one would just get it.
+        private void WhileAnotherThreadHoldsLock(Action action)
+        {
             TimeSpan original = SqliteSaveLoader.CleanLockTimeout;
             SqliteSaveLoader.CleanLockTimeout = TimeSpan.FromMilliseconds(100);
-
-            // The read lock must be held by a *different* thread than the one calling Clean():
-            // ReaderWriterLockSlim is thread-affine, so a single thread holding a read lock and
-            // then requesting a write lock is an invalid upgrade (throws), not a timeout.
             ManualResetEventSlim lockHeldSignal = new ManualResetEventSlim(false);
             ManualResetEventSlim releaseGate = new ManualResetEventSlim(false);
             Task holderTask = Task.Run(() =>
             {
-                _loader._connectionLock.EnterReadLock();
-                lockHeldSignal.Set();
-                releaseGate.Wait(TimeSpan.FromSeconds(5));
-                _loader._connectionLock.ExitReadLock();
+                lock (_loader._connectionLock)
+                {
+                    lockHeldSignal.Set();
+                    releaseGate.Wait(TimeSpan.FromSeconds(5));
+                }
             });
 
             try
             {
                 Assert.That(lockHeldSignal.Wait(TimeSpan.FromSeconds(5)), Is.True,
-                    "Background thread never signalled that it acquired the read lock.");
-
-                LogAssert.Expect(LogType.Warning, new Regex("timed out waiting"));
-                Assert.DoesNotThrow(() => ((Cleanable)_loader).Clean());
+                    "Background thread never signalled that it acquired the lock.");
+                action();
             }
             finally
             {
@@ -391,9 +400,117 @@ namespace Calluna.Persistence.Tests
                 holderTask.Wait(TimeSpan.FromSeconds(5));
                 SqliteSaveLoader.CleanLockTimeout = original;
             }
+        }
 
-            // Clean() closed _connection despite the timeout, so this reopens it.
-            Assert.DoesNotThrow(() => _loader.Save("warmup", 2));
+        // -----------------------------------------------------------------------
+        // 1.13.0 — exclusive operations, Archive/Clear give up on a timeout, synchronous mode
+        // -----------------------------------------------------------------------
+
+        [Test]
+        [Description("An operation of another thread while a batch is open => waits for the commit instead of " +
+                     "running inside the batch's transaction (where a rollback would have taken it along).")]
+        public void Batch_OperationOfAnotherThread_WaitsForCommit()
+        {
+            IBatchableSaveLoader batch = _loader;
+            batch.BeginBatch();
+            bool batchOpen = true;
+            try
+            {
+                _loader.Save("inBatch", 1);
+                Task other = Task.Run(() => _loader.Save("other", 2));
+
+                Assert.That(other.Wait(TimeSpan.FromMilliseconds(300)), Is.False,
+                    "The other thread's Save() ran while the batch was open.");
+
+                batch.RollbackBatch();
+                batchOpen = false;
+
+                Assert.That(other.Wait(TimeSpan.FromSeconds(5)), Is.True);
+            }
+            finally
+            {
+                if (batchOpen)
+                    batch.RollbackBatch();
+            }
+
+            Assert.That(_loader.Has("inBatch"), Is.False);
+            Assert.That(_loader.Load<int>("other"), Is.EqualTo(2), "The rollback took the other thread's write along.");
+        }
+
+        [Test]
+        [Description("RollbackBatch after a batch already ended => does nothing (GameDataWriter rolls back " +
+                     "after a CommitBatch that threw, which ended the batch itself).")]
+        public void RollbackBatch_WithoutBatch_DoesNothing()
+        {
+            _loader.Save("key", 1);
+
+            Assert.DoesNotThrow(() => ((IBatchableSaveLoader)_loader).RollbackBatch());
+            Assert.That(_loader.Load<int>("key"), Is.EqualTo(1));
+        }
+
+        [Test]
+        [Description("Archive() while an operation doesn't finish in time => TimeoutException, the database " +
+                     "stays where it is. Before 1.13.0 its files were moved while still in use.")]
+        public void Archive_LockWaitTimesOut_ThrowsAndLeavesDatabase()
+        {
+            _loader.Save("key", 1);
+
+            WhileAnotherThreadHoldsLock(() =>
+                Assert.Throws<TimeoutException>(() => ((IArchivableSaveLoader)_loader).Archive(".archived")));
+
+            Assert.That(File.Exists(ActualPath + ".archived"), Is.False);
+            Assert.That(_loader.Load<int>("key"), Is.EqualTo(1));
+        }
+
+        [Test]
+        [Description("Clear() while an operation doesn't finish in time => TimeoutException, nothing deleted, " +
+                     "OnClear not raised.")]
+        public void Clear_LockWaitTimesOut_ThrowsAndLeavesDatabase()
+        {
+            _loader.Save("key", 1);
+            bool cleared = false;
+            _loader.OnClear += () => cleared = true;
+
+            WhileAnotherThreadHoldsLock(() => Assert.Throws<TimeoutException>(() => _loader.Clear()));
+
+            Assert.That(cleared, Is.False);
+            Assert.That(_loader.Load<int>("key"), Is.EqualTo(1));
+        }
+
+        [Test]
+        [Description("Archive() inside a batch => InvalidOperationException, the batch can still be committed.")]
+        public void Archive_InsideBatch_Throws()
+        {
+            IBatchableSaveLoader batch = _loader;
+            batch.BeginBatch();
+            _loader.Save("key", 1);
+
+            Assert.Throws<InvalidOperationException>(() => ((IArchivableSaveLoader)_loader).Archive(".archived"));
+            batch.CommitBatch();
+
+            Assert.That(_loader.Load<int>("key"), Is.EqualTo(1));
+        }
+
+        [TestCase(SqliteSynchronousMode.Default)]
+        [TestCase(SqliteSynchronousMode.Normal)]
+        [TestCase(SqliteSynchronousMode.Off)]
+        [Description("Every synchronous mode => data is saved and read back by a new instance.")]
+        public void SynchronousMode_SavesAndLoads(SqliteSynchronousMode mode)
+        {
+            ((Cleanable)_loader).Clean();
+            SqliteSaveLoader loader = BuildLoader(_tempFileName, mode);
+            loader.Save("key", 5);
+            ((Cleanable)loader).Clean();
+
+            SqliteSaveLoader fresh = BuildLoader(_tempFileName, mode);
+            try
+            {
+                Assert.That(fresh.Load<int>("key"), Is.EqualTo(5));
+            }
+            finally
+            {
+                ((Cleanable)fresh).Clean();
+            }
         }
 
         // -----------------------------------------------------------------------

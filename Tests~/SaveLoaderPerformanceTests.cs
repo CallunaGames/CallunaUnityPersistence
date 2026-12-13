@@ -319,7 +319,11 @@ namespace Calluna.Persistence.Tests
             Mock<Resolver> resolver = new Mock<Resolver>();
             resolver.Setup(r => r.Resolve<JsonSerializer>()).Returns(serializer);
             resolver.Setup(r => r.Resolve<SqliteSaveLoader.Arguments>())
-                .Returns(new SqliteSaveLoader.Arguments { FileName = fileName, SynchronousOff = synchronousOff });
+                .Returns(new SqliteSaveLoader.Arguments
+                {
+                    FileName = fileName,
+                    Synchronous = synchronousOff ? SqliteSynchronousMode.Off : SqliteSynchronousMode.Default,
+                });
 
             SqliteSaveLoader loader = new SqliteSaveLoader();
             ((Injectable)loader).Inject(resolver.Object);

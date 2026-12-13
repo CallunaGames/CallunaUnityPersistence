@@ -22,5 +22,13 @@ namespace Calluna.Persistence
         /// Loaders that opt into dirty tracking should clear their dirty flag here.
         /// </summary>
         void MarkClean() { }
+
+        /// <summary>
+        /// Checks that <paramref name="value"/> - data this loader just serialized - could be loaded
+        /// again, without applying it: throws if not. Called by
+        /// <see cref="GameDataPersistence.CreateBackupAsync"/> before the data is backed up. Defaults to
+        /// no check; <see cref="DataSaveLoader{TData}"/> deserializes the data.
+        /// </summary>
+        void Verify(JToken value) { }
     }
 }

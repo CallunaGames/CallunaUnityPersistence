@@ -15,9 +15,14 @@ namespace Calluna.Persistence
     /// <para>
     /// Retention: per save version the newest <see cref="Settings.BackupsPerVersion"/> backups, plus the
     /// newest backup of the build before the latest one - so a buggy release that doesn't change the save
-    /// version can't rotate away the last backup of the build before it. Only the newest
+    /// version can't rotate away the last backup of the build before it. With
+    /// <see cref="Settings.OlderBackupAges"/> some older backups are kept in addition (see there). Only the newest
     /// <see cref="Settings.VersionsKept"/> save versions up to the current one are kept; backups of a newer
     /// save version (from a newer game, after a downgrade) are never deleted.
+    /// </para>
+    /// <para>
+    /// A backup is read back and compared before it replaces anything: a file that didn't reach the disk
+    /// intact is dropped and rotates no older backup away.
     /// </para>
     /// </summary>
     internal class GameDataBackupStore
@@ -27,7 +32,7 @@ namespace Calluna.Persistence
 
         private readonly Settings _settings;
         private readonly object _lock = new object();
-        private Task _pendingWrite = Task.CompletedTask;
+        private Task<bool> _pendingWrite = Task.FromResult(true);
 
         internal GameDataBackupStore(Settings settings)
         {
@@ -36,9 +41,10 @@ namespace Calluna.Persistence
 
         /// <summary>
         /// Backs up <paramref name="data"/>. Serializes on the calling thread (so later changes to the
-        /// tokens don't matter), writes and rotates on a background thread.
+        /// tokens don't matter), writes, verifies and rotates on a background thread.
         /// </summary>
-        internal Task CreateAsync(IReadOnlyList<(int SaveVersion, Dictionary<string, JToken> Data)> backups,
+        /// <returns>Whether every backup was written and verified. Never faults.</returns>
+        internal Task<bool> CreateAsync(IReadOnlyList<(int SaveVersion, Dictionary<string, JToken> Data)> backups,
             int currentVersion, string gameVersion, DateTime createdUtc)
         {
             List<(string Path, string Content)> files = new List<(string, string)>(backups.Count);
@@ -100,7 +106,7 @@ namespace Calluna.Persistence
         // Private
         // -----------------------------------------------------------------------
 
-        private void WriteAndRotate(List<(string Path, string Content)> files, int currentVersion)
+        private bool WriteAndRotate(List<(string Path, string Content)> files, int currentVersion)
         {
             try
             {
@@ -111,21 +117,32 @@ namespace Calluna.Persistence
                     // leaves a truncated backup behind.
                     string temporaryPath = path + ".tmp";
                     File.WriteAllText(temporaryPath, content);
+                    // The content is valid JSON by construction, so a file that reads back the same is a
+                    // backup RestoreBackup can read.
+                    if (File.ReadAllText(temporaryPath) != content)
+                    {
+                        File.Delete(temporaryPath);
+                        throw new IOException($"The backup '{path}' didn't read back as it was written.");
+                    }
                     if (File.Exists(path))
                         File.Delete(path);
                     File.Move(temporaryPath, path);
                 }
                 Rotate(currentVersion);
+                return true;
             }
             catch (Exception e)
             {
                 Debug.LogWarning($"Failed to write a game data backup to '{_settings.Directory}': {e}");
+                return false;
             }
         }
 
         private void Rotate(int currentVersion)
         {
-            List<GameDataBackup> backups = List();
+            // A backup whose data can't be read (List only reads the header) takes no place of a good
+            // one. Like other unreadable files it is left alone - for support, and never restorable anyway.
+            List<GameDataBackup> backups = List().Where(HasReadableData).ToList();
             List<IGrouping<int, GameDataBackup>> versions = backups
                 .Where(backup => backup.SaveVersion <= currentVersion)
                 .GroupBy(backup => backup.SaveVersion)
@@ -142,7 +159,20 @@ namespace Calluna.Persistence
             }
         }
 
-        // The newest BackupsPerVersion, plus the newest backup of the build before the latest one.
+        private bool HasReadableData(GameDataBackup backup)
+        {
+            try
+            {
+                return ReadData(backup).Count > 0;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        // The newest BackupsPerVersion, plus the newest backup of the build before the latest one, plus the
+        // older ones of Settings.OlderBackupAges.
         private HashSet<GameDataBackup> Retained(IEnumerable<GameDataBackup> versionBackups)
         {
             List<GameDataBackup> newestFirst = versionBackups.OrderByDescending(backup => backup.CreatedUtc).ToList();
@@ -151,8 +181,36 @@ namespace Calluna.Persistence
             GameDataBackup previousBuild = newestFirst.FirstOrDefault(backup => backup.GameVersion != latestBuild);
             if (previousBuild != null)
                 retained.Add(previousBuild);
+            retained.UnionWith(RetainedByAge(newestFirst));
             return retained;
         }
+
+        // Ages count from the newest backup, not from the clock - rotation only runs when a backup was
+        // written, and a changed system time shouldn't decide what's kept.
+        private IEnumerable<GameDataBackup> RetainedByAge(List<GameDataBackup> newestFirst)
+        {
+            if (_settings.OlderBackupAges == null || _settings.OlderBackupAges.Count == 0)
+                yield break;
+
+            List<TimeSpan> ages = _settings.OlderBackupAges.OrderBy(age => age).ToList();
+            DateTime newest = newestFirst[0].CreatedUtc;
+            TimeSpan from = TimeSpan.Zero;
+            foreach (TimeSpan until in ages)
+            {
+                // The oldest one of the span: it stays until it moves on to the next span. Keeping the
+                // newest instead would replace it with every new backup, and none would ever grow old.
+                GameDataBackup oldest = newestFirst.LastOrDefault(backup => IsInSpan(newest - backup.CreatedUtc, from, until));
+                if (oldest != null)
+                    yield return oldest;
+                from = until;
+            }
+
+            GameDataBackup beyond = newestFirst.FirstOrDefault(backup => newest - backup.CreatedUtc >= from);
+            if (beyond != null)
+                yield return beyond;
+        }
+
+        private static bool IsInSpan(TimeSpan age, TimeSpan from, TimeSpan until) => age >= from && age < until;
 
         private static bool TryReadInfo(string path, out GameDataBackup backup)
         {
@@ -206,6 +264,15 @@ namespace Calluna.Persistence
             public string Directory;
             public int BackupsPerVersion = 3;
             public int VersionsKept = 3;
+
+            /// <summary>
+            /// Keeps older backups per save version in addition to the newest
+            /// <see cref="BackupsPerVersion"/> - e.g. one day and seven days: the oldest backup younger
+            /// than a day, the oldest between one and seven days, and the newest one older than seven
+            /// days. So a save that broke unnoticed some time ago still has a backup from before, however
+            /// many backups were created since. Up to one backup per age and one more. Null or empty: none.
+            /// </summary>
+            public IReadOnlyList<TimeSpan> OlderBackupAges;
         }
     }
 }

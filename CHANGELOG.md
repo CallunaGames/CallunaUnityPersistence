@@ -1,3 +1,23 @@
+## [1.13.0] - 2026-12-13
+
+Requires `com.calluna.core` 1.7.0 and `com.calluna.di` 1.6.0. Consolidates 1.13.0-pre.1 and pre.2, tested in the game (Recording build: load, save, restart, runtime backup, restoring backups, failed restores, a save of a newer version).
+
+### Added
+- **Backups at runtime**: `GameDataPersistence.CreateBackupAsync()` backs up the current state while the game runs - `Load()` only backs up what it loaded, so a long session had no backup of its progress. Every `DataSaveLoader` is serialized (dirty or not) and verified first, on the calling thread; returns a `Task<bool>` that never faults.
+- `IDataSaveLoader.Verify(JToken)` (default: no check) and `DataSaveLoader.Verify`: checks that data the loader just serialized could be loaded again, without applying it. `DataSaveLoader<TData>` deserializes it as `Load` would. A state that fails is not backed up.
+- **Keep Older Backups** (`GameDataInstaller`, on by default): per save version the oldest backup younger than a day, the oldest between a day and a week old and the newest one older than a week are kept in addition to the newest **Backups Per Version** - up to 3 more files per version. With frequent backups the newest ones alone only reach back a short time.
+- `SqliteSaveLoaderInstaller` **Synchronous** (`SqliteSynchronousMode`: `Default`, `Normal`, `Off`): `Normal` syncs at WAL checkpoints - an OS crash or power loss may lose the last commits but can't corrupt the database, at nearly the speed of `Off`. Replaces the **Synchronous Off** toggle; scenes and prefabs saved with it keep their setting.
+
+### Changed
+- **`SqliteSaveLoader` runs one operation at a time**, and a batch keeps other threads out until it's committed or rolled back. Before, operations ran concurrently on the shared connection: a `Load`/`Save` on the main thread during a background `SaveAsync()` ran inside that save's transaction - a rollback took its write along - and a batch begun after `Clean()` shared its short-lived connection with other threads. A main-thread operation now waits for a running background save (a few ms).
+- **`SqliteSaveLoader.Clear()` and `Archive` (`ArchiveStoredData`, `RestoreBackup`) throw `TimeoutException`** when an operation doesn't finish within 5 s, and leave the database untouched. Before, they closed the connection anyway and deleted or moved the files of a database still in use. The files are now moved or deleted before another operation can reopen the database. `Clean()` still closes after the timeout, so quitting can't hang.
+- **A backup is read back before it counts**: a file that didn't reach the disk as written is dropped and rotates no older backup away.
+- A backup whose data can't be read (readable header, broken or empty `Data`) doesn't count among the kept backups and is not deleted. Before, it took the place of a good one, which rotation then deleted.
+- A save with a version but no data (it loads as a new game) is no longer backed up.
+
+### Fixed
+- `SaveAsync()`: a snapshot queued in the moment the running background write finished was never written (the write had already checked for queued snapshots, but its task wasn't completed yet). The returned task still completed as saved.
+
 ## [1.12.0] - 2026-11-08
 
 Requires `com.calluna.core` 1.7.0 and `com.calluna.di` 1.6.0. Consolidates 1.12.0-pre.1 and pre.2. Makes a second `GameDataPersistence` for settings in a JSON file (cloud-synced) next to the save game safe to use.

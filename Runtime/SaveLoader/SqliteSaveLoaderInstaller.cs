@@ -20,10 +20,15 @@ namespace Calluna.Persistence
                  "multiple threads. Enable this when using GameDataPersistence.SaveAsync().")]
         [SerializeField] private bool _fullMutex = false;
 
-        [Tooltip("Sets PRAGMA synchronous=OFF, removing WAL frame syncing. Reduces per-transaction " +
-                 "overhead significantly at the cost of potential data loss on OS crash or power failure. " +
-                 "Safe on normal application exit.")]
-        [SerializeField] private bool _synchronousOff = false;
+        [Tooltip("PRAGMA synchronous. Default (FULL): every commit is synced to disk. Normal: synced at WAL " +
+                 "checkpoints - an OS crash or power loss may lose the last commits, the database stays " +
+                 "consistent. Off: never synced - fastest, but an OS crash or power loss can corrupt the " +
+                 "database. An application crash loses nothing in any mode.")]
+        [SerializeField] private SqliteSynchronousMode _synchronous = SqliteSynchronousMode.Default;
+
+        // Replaced by _synchronous in 1.13. Still read so scenes and prefabs saved before keep their
+        // setting; OnValidate moves it over when the object is next edited.
+        [SerializeField, HideInInspector] private bool _synchronousOff = false;
 
         private static readonly string[] ValidExtensions = { ".db", ".sqlite", ".sqlite3", ".db3" };
 
@@ -35,12 +40,20 @@ namespace Calluna.Persistence
                 {
                     FileName = ResolveFileName(_fileName),
                     FullMutex = _fullMutex,
-                    SynchronousOff = _synchronousOff,
+                    Synchronous = _synchronousOff ? SqliteSynchronousMode.Off : _synchronous,
                 })
                 .AsSingle();
 
             binder.BindToNewSelf<JsonSerializer>()
                 .AsSingle();
+        }
+
+        private void OnValidate()
+        {
+            if (!_synchronousOff)
+                return;
+            _synchronous = SqliteSynchronousMode.Off;
+            _synchronousOff = false;
         }
 
         private static string ResolveFileName(string fileName)
